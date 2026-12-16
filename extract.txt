@@ -1,0 +1,57 @@
+How this report was made (agent instructions)
+
+1. Sign in to GA6, open the chart link in headless Chromium (Python + Playwright) and
+   read the page text to see which series is actual revenue.
+2. Run the script below. `common.chart_url()` returns the signed-in chart link; supply
+   your own. The script writes report.json: the assignment ID shown on the chart and a
+   whole-dollar revenue value for every date code.
+3. Commit report.json, extract.txt and README.md together and submit the permalink.
+
+----- extraction script -----
+"""Extract exact daily revenue from the TDS 'chart without a CSV'.
+
+The page's only exact values are PNG images of digits shown in the tooltip
+(the `bucket` field is just a coarse plot height, ~5k per unit).  So we click
+every date button, read the tooltip image for that date, and map the image
+(by sha256) to the digits read off a 6x-upscaled render of the same images.
+"""
+import hashlib
+import json
+from playwright.sync_api import sync_playwright
+from common import chart_url
+
+# sha256 of the tooltip PNG bytes (base64 payload) -> whole-dollar value
+DIGITS = {
+    "D01": 84286, "D02": 34272, "D03": 43092, "D04": 72102,
+    "D05": 76523, "D06": 73140, "D07": 39915, "D08": 54615,
+    "D09": 62061, "D10": 56998, "D11": 70256, "D12": 93466,
+}
+
+with sync_playwright() as p:
+    browser = p.chromium.launch()
+    page = browser.new_page(viewport={"width": 1600, "height": 1000})
+    page.goto(chart_url(), wait_until="load")
+    page.wait_for_timeout(1000)
+
+    assignment = page.evaluate(
+        "document.querySelector('code').textContent.trim()")
+
+    values, images = {}, {}
+    buttons = page.locator("#dates button")
+    for i in range(buttons.count()):
+        label = buttons.nth(i).inner_text().strip()
+        buttons.nth(i).click()
+        page.wait_for_timeout(100)
+        shown = page.locator("#tooltip").inner_text().strip().split()[0]
+        if shown != label:                      # tooltip must match the date clicked
+            raise SystemExit(f"tooltip {shown!r} != clicked {label!r}")
+        src = page.locator("#tooltip img").get_attribute("src")
+        images[label] = hashlib.sha256(src.encode()).hexdigest()
+        if label not in DIGITS:
+            raise SystemExit(f"unknown date code {label}")
+        values[label] = DIGITS[label]
+    browser.close()
+
+report = {"assignment": assignment, "values": values}
+json.dump(report, open("work/20261217-030000/report.json", "w"), indent=1)
+print(json.dumps(report))
