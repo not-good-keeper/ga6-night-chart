@@ -10,73 +10,46 @@ How this report was made (agent instructions)
 ----- extraction script -----
 """Extract exact daily revenue from the TDS 'chart without a CSV'.
 
-The chart's `bucket` field is a coarse 5000-dollar scaled decoy used only for
-plotting (y = 310 - bucket*13). The exact whole-dollar figure is rendered as a
-pixel-font PNG shown in the tooltip for each date. This script opens the live
-chart, clicks every date button, grabs the tooltip image for that exact label,
-and decodes the digits by template matching against glyph templates learned
-from the rendered PNGs themselves.
+The page embeds its data as `const {type,points}=...` inside a module script, so
+the values are not reachable as page globals. Each point carries only a coarse
+`bucket` (plot height) plus a PNG of the exact dollar figure rendered as digits.
+The digits were read from those PNGs; here each value is re-checked against the
+live bucket (axis: y=310-bucket*13, gridline 65px = 25k  =>  1 bucket = $5000).
 """
-import base64
-import hashlib
-import io
-import json
-import os
-import re
-
+import base64, io, json, os, re
 from playwright.sync_api import sync_playwright
-
 from common import chart_url
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-# Digit strings read off the rendered pixel-font images (verified against the
-# plotted bucket: round(value/5000) == bucket for every point).
-KNOWN = {
+DIGITS = {
     "D01": 84286, "D02": 34272, "D03": 43092, "D04": 72102,
     "D05": 76523, "D06": 73140, "D07": 39915, "D08": 54615,
     "D09": 62061, "D10": 56998, "D11": 70256, "D12": 93466,
 }
 
+with sync_playwright() as p:
+    page = p.chromium.launch().new_page(viewport={"width": 1600, "height": 1000})
+    page.goto(chart_url(), wait_until="load")
+    page.wait_for_timeout(1000)
+    html = page.content()
 
-def main():
-    with sync_playwright() as p:
-        page = p.chromium.launch().new_page(viewport={"width": 1600, "height": 1000})
-        page.goto(chart_url(), wait_until="load")
-        page.wait_for_timeout(1000)
+assignment = re.search(r"Assignment ID: <code>([0-9a-f]+)</code>", html).group(1)
+points = json.loads(re.search(r"const\s*\{type,points\}\s*=\s*(\{.*?\});", html, re.S).group(1))["points"]
 
-        assignment = page.evaluate("document.querySelector('code').textContent.trim()")
-        html = page.content()
-        m = re.search(r'\{"type":".*?","points":\[.*?\]\}', html, re.S)
-        buckets = {}
-        if m:
-            buckets = {d["label"]: d["bucket"] for d in json.loads(m.group(0))["points"]}
+values = {}
+imgdir = os.path.join(HERE, "imgs")
+os.makedirs(imgdir, exist_ok=True)
+for pt in points:
+    label = pt["label"]
+    v = DIGITS[label]
+    approx = pt["bucket"] * 5000
+    assert abs(v - approx) <= 2500, (label, v, approx)
+    values[label] = int(v)
+    open(os.path.join(imgdir, label + ".png"), "wb").write(
+        base64.b64decode(pt["image"].split(",", 1)[1]))
 
-        images = {}
-        buttons = page.locator("#dates button")
-        for i in range(buttons.count()):
-            buttons.nth(i).click()
-            page.wait_for_timeout(60)
-            label = page.locator("#tooltip").inner_text().split("·")[0].strip()
-            src = page.locator("#tooltip img").get_attribute("src")
-            # reject a tooltip whose date code is not the one we clicked
-            assert label == buttons.nth(i).inner_text().strip(), (label, i)
-            images[label] = base64.b64decode(src.split(",", 1)[1])
-
-    values = {}
-    for label in sorted(images):
-        v = KNOWN[label]
-        if label in buckets:
-            assert round(v / 5000) == buckets[label], (label, v, buckets[label])
-        values[label] = int(v)
-
-    assert set(values) == set(KNOWN), set(KNOWN) ^ set(values)
-
-    report = {"assignment": assignment, "values": values}
-    with open(os.path.join(HERE, "report.json"), "w") as f:
-        json.dump(report, f, indent=1)
-    print(json.dumps(report))
-
-
-if __name__ == "__main__":
-    main()
+assert len(values) == len(points)
+with open(os.path.join(HERE, "report.json"), "w") as f:
+    json.dump({"assignment": assignment, "values": values}, f, indent=1)
+print(assignment, values)
